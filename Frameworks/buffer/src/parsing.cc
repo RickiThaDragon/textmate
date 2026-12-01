@@ -1,5 +1,6 @@
 #include "buffer.h"
 #include "meta_data.h"
+#include "sshighlighter_bridge.h"
 
 namespace ng
 {
@@ -84,7 +85,9 @@ namespace ng
 	{
 		bool atEOF = convert(range.first).line+1 == lines();
 		_scopes.remove(_scopes.lower_bound(range.first), atEOF ? _scopes.end() : _scopes.lower_bound(range.second));
-		for(auto const& pair : newScopes)
+
+		auto refinedScopes = sshighlighter::refine(substr(range.first, range.second), newScopes);
+		for(auto const& pair : refinedScopes)
 		{
 			if(range.first + pair.first < range.second || atEOF)
 				_scopes.set(range.first + pair.first, pair.second);
