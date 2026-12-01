@@ -1,37 +1,1507 @@
 #include "sshighlighter_bridge.h"
+#include <regex>
+#include <vector>
+#include <string>
+#include <algorithm>
 
-// This file is the ONLY place that should ever need to know about
-// SemanticSyntaxHighlighter's actual API. Everything else in this framework
-// only deals in scope::scope_t / std::map<size_t, scope::scope_t>, so the
-// core stays exactly as portable as it already is across the Nova, Sublime
-// and Zed ports.
+// =====================================================================
+// AUTO-EXTRACTED from SSHighlighter (ACPI_StudioBeast/src/sshighlighter.cpp)
+// via /home/claude/work/extract_rules.py -- every pattern/tokenType/
+// priority below was parsed out of the real addRule(...) calls, not
+// retyped by hand, so it is byte-for-byte faithful to the Qt source,
+// with one deliberate transform: a pattern that began with the inline
+// "(?i)" flag (valid in Qt's PCRE-flavored QRegularExpression, a hard
+// syntax error in std::regex's ECMAScript grammar) has that prefix
+// stripped and case_insensitive set true instead, applied via
+// std::regex_constants::icase at compile time -- same effect, different
+// mechanism. Confirmed by compiling all 1,179 ported patterns under
+// std::regex: these (SQL and CMake keywords) were the only failures.
 //
-// Still needed to finish this file:
-//   1. However the core is invoked per line today (function name + args) —
-//      most likely takes a QString in the Qt build; here it'll be a
-//      std::string since this framework has no Qt dependency.
-//   2. However it reports results: presumably a list of
-//      [start, length, TokenStyle-or-similar tag] ranges, mirroring what
-//      highlightBlock()/setFormat() consumes today — NOT a scope_t, since
-//      scope_t is a TextMate-only concept.
-//   3. A stable string per semantic tag/TokenStyle to use as the pushed
-//      scope atom (e.g. "meta.semantic.function-call",
-//      "meta.semantic.macro-expansion") — these become real .tmTheme
-//      selectors, so naming them TextMate-scope-style now saves a rename
-//      later when you write the matching theme.
-//
-// Once that's in hand, the body below becomes: run the core over lineText,
-// walk its result ranges, and for each one push_scope() the matching atom
-// onto whatever grammarScopes already had at that offset.
+// tokenType strings are already dot-delimited the way TextMate scopes
+// are (e.g. "entity.name.function.cpp"), so each one becomes a pushed
+// scope atom prefixed with "meta.semantic." to keep it unambiguously
+// a semantic (not grammar) scope for .tmTheme selectors to target,
+// while keeping the grammar's own original scope untouched underneath.
+// =====================================================================
 
 namespace sshighlighter
 {
+	namespace
+	{
+		struct rule_t
+		{
+			char const* pattern;
+			char const* token_type;
+			int priority;
+			bool case_insensitive;
+		};
+
+		rule_t const cpp_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.cpp", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.cpp", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.cpp", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.cpp", 100, false },
+			{ "#\\s*include\\s*<[^>]+>", "string.other.lt-gt.include.cpp", 90, false },
+			{ "#\\s*include\\s*\"[^\"]+\"", "keyword.directive.include.cpp", 90, false },
+			{ "#\\s*define\\b", "keyword.control.directive.define.cpp", 90, false },
+			{ "#\\s*ifdef\\b", "keyword.control.directive.ifdef.cpp", 90, false },
+			{ "#\\s*ifndef\\b", "keyword.control.directive.ifndef.cpp", 90, false },
+			{ "#\\s*endif\\b", "keyword.control.directive.endif.cpp", 90, false },
+			{ "#\\s*pragma\\b", "keyword.control.directive.pragma.cpp", 90, false },
+			{ "#\\s*undef\\b", "keyword.control.directive.undef.cpp", 90, false },
+			{ "#\\s*if\\b", "keyword.control.directive.if.cpp", 90, false },
+			{ "#\\s*else\\b", "keyword.control.directive.else.cpp", 90, false },
+			{ "#\\s*elif\\b", "keyword.control.directive.elif.cpp", 90, false },
+			{ "\\bNULL\\b", "constant.language.null.cpp", 85, false },
+			{ "\\bnullptr\\b", "constant.language.null.cpp", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.cpp", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.cpp", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.cpp", 85, false },
+			{ "\\b\\d+\\.\\d+[fF]?\\b", "constant.numeric.float.cpp", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.cpp", 85, false },
+			{ "\\breturn\\b", "keyword.return.cpp", 80, false },
+			{ "\\bif\\b", "keyword.conditional.cpp", 80, false },
+			{ "\\belse\\b", "keyword.conditional.cpp", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.cpp", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.cpp", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.cpp", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.cpp", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.cpp", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.cpp", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.cpp", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.cpp", 80, false },
+			{ "\\bgoto\\b", "keyword.control.flow.cpp", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.cpp", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.cpp", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.cpp", 80, false },
+			{ "\\bnew\\b", "keyword.new.cpp", 80, false },
+			{ "\\bdelete\\b", "keyword.delete.cpp", 80, false },
+			{ "\\bpublic\\b", "storage.modifier.public.cpp", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.cpp", 78, false },
+			{ "\\bprotected\\b", "storage.modifier.protected.cpp", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.cpp", 78, false },
+			{ "\\bconst\\b", "storage.modifier.const.cpp", 78, false },
+			{ "\\bvolatile\\b", "storage.modifier.volatile.cpp", 78, false },
+			{ "\\bmutable\\b", "storage.modifier.mutable.cpp", 78, false },
+			{ "\\bextern\\b", "storage.modifier.extern.cpp", 78, false },
+			{ "\\binline\\b", "storage.modifier.inline.cpp", 78, false },
+			{ "\\bvirtual\\b", "storage.modifier.virtual.cpp", 78, false },
+			{ "\\bexplicit\\b", "storage.modifier.explicit.cpp", 78, false },
+			{ "\\bconstexpr\\b", "storage.modifier.constexpr.cpp", 78, false },
+			{ "\\bclass\\b", "keyword.class.cpp", 75, false },
+			{ "\\bstruct\\b", "keyword.struct.cpp", 75, false },
+			{ "\\benum\\b", "keyword.enum.cpp", 75, false },
+			{ "\\bunion\\b", "keyword.union.cpp", 75, false },
+			{ "\\btypedef\\b", "keyword.typedef.cpp", 75, false },
+			{ "\\busing\\b", "keyword.using.cpp", 75, false },
+			{ "\\bnamespace\\b", "keyword.namespace.cpp", 75, false },
+			{ "\\btemplate\\b", "keyword.template.cpp", 75, false },
+			{ "\\btypename\\b", "keyword.typename.cpp", 75, false },
+			{ "\\bvoid\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bbool\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bchar\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bwchar_t\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bchar16_t\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bchar32_t\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bshort\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bint\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\blong\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bfloat\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bdouble\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bsigned\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bunsigned\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bsize_t\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bauto\\b", "support.storage.type.builtin.cpp", 75, false },
+			{ "\\bthis\\b", "variable.language.this.cpp", 75, false },
+			{ "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*::", "support.other.namespace.cpp", 70, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b(?=\\s*[({])", "entity.name.class.cpp", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*\\(", "entity.name.function.cpp", 68, false },
+			{ "\\.\\s*([a-z_][A-Za-z0-9_]*)\\s*\\(", "entity.name.function.method.cpp", 68, false },
+			{ "->\\s*([a-z_][A-Za-z0-9_]*)\\s*\\(", "entity.name.function.method.cpp", 68, false },
+			{ "\\.\\s*([a-z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.cpp", 65, false },
+			{ "->\\s*([a-z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.cpp", 65, false },
+			{ "\\(([^)]+)\\)", "variable.parameter.cpp", 65, false },
+			{ "\\*\\s*([a-z_][A-Za-z0-9_]*)\\b", "variable.other.declaration.pointer.cpp", 63, false },
+			{ "&\\s*([a-z_][A-Za-z0-9_]*)\\b", "variable.other.declaration.reference.cpp", 63, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*=", "variable.other.assignment.cpp", 60, false },
+			{ "[+\\-*/%=<>!&|^~]", "keyword.operator.cpp", 55, false },
+			{ "\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.cpp", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.cpp", 50, false },
+		};
+
+		rule_t const c_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.c", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.c", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.c", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.c", 100, false },
+			{ "#\\s*include\\s*<[^>]+>", "string.other.lt-gt.include.c", 90, false },
+			{ "#\\s*include\\s*\"[^\"]+\"", "keyword.include.c", 90, false },
+			{ "#\\s*define\\b", "keyword.define.c", 90, false },
+			{ "#\\s*ifdef\\b", "keyword.control.directive.c", 90, false },
+			{ "#\\s*ifndef\\b", "keyword.control.directive.c", 90, false },
+			{ "#\\s*endif\\b", "keyword.control.directive.c", 90, false },
+			{ "#\\s*pragma\\b", "keyword.control.directive.c", 90, false },
+			{ "\\bNULL\\b", "constant.language.null.c", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.c", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.c", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.c", 85, false },
+			{ "\\b\\d+\\.\\d+[fF]?\\b", "constant.numeric.float.c", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.c", 85, false },
+			{ "\\breturn\\b", "keyword.return.c", 80, false },
+			{ "\\bif\\b", "keyword.conditional.c", 80, false },
+			{ "\\belse\\b", "keyword.conditional.c", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.c", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.c", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.c", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.c", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.c", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.c", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.c", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.c", 80, false },
+			{ "\\bgoto\\b", "keyword.control.flow.c", 80, false },
+			{ "\\bstatic\\b", "storage.modifier.static.c", 78, false },
+			{ "\\bconst\\b", "storage.modifier.const.c", 78, false },
+			{ "\\bvolatile\\b", "storage.modifier.volatile.c", 78, false },
+			{ "\\bextern\\b", "storage.modifier.extern.c", 78, false },
+			{ "\\binline\\b", "storage.modifier.inline.c", 78, false },
+			{ "\\bregister\\b", "storage.modifier.register.c", 78, false },
+			{ "\\bstruct\\b", "keyword.struct.c", 75, false },
+			{ "\\benum\\b", "keyword.enum.c", 75, false },
+			{ "\\bunion\\b", "keyword.union.c", 75, false },
+			{ "\\btypedef\\b", "keyword.typedef.c", 75, false },
+			{ "\\bvoid\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bchar\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bshort\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bint\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\blong\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bfloat\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bdouble\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bsigned\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bunsigned\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\bsize_t\\b", "support.storage.type.builtin.c", 75, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*\\(", "entity.name.function.c", 68, false },
+			{ "\\.\\s*([a-z_][A-Za-z0-9_]*)\\b", "variable.other.member.c", 65, false },
+			{ "->\\s*([a-z_][A-Za-z0-9_]*)\\b", "variable.other.member.c", 65, false },
+			{ "\\*\\s*([a-z_][A-Za-z0-9_]*)\\b", "variable.other.declaration.pointer.c", 63, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*=", "variable.other.assignment.c", 60, false },
+			{ "[+\\-*/%=<>!&|^~]", "keyword.operator.c", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.c", 50, false },
+		};
+
+		rule_t const acpi_rules[] =
+		{
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.asl", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.asl", 85, false },
+			{ "\\bDefinitionBlock\\b", "keyword.definitionblock.asl", 80, false },
+			{ "\\bScope\\b", "keyword.scope.asl", 80, false },
+			{ "\\b(?:Device|Processor|ThermalZone|PowerResource)\\b", "keyword.device.asl", 80, false },
+			{ "\\bMethod\\b", "keyword.method.asl", 80, false },
+			{ "\\b(?:Name|Alias|External|Mutex|Event)\\b", "keyword.name.asl", 80, false },
+			{ "\\b(?:OperationRegion|Field|IndexField|BankField|DataTableRegion)\\b", "keyword.operationregion.asl", 80, false },
+			{ "\\b(?:If|Else|ElseIf|Switch|Case|Default|While|Break|Continue|Return|BreakPoint|Fatal|NoOp)\\b", "keyword.control.asl", 80, false },
+			{ "\\b(?:Package|Buffer|ResourceTemplate)\\b", "storage.type.asl", 78, false },
+			{ "\\b(?:Store|CopyObject|Add|Subtract|Multiply|Divide|Mod|Increment|Decrement|And|NAnd|Or|NOr|XOr|Not|ShiftLeft|ShiftRight|LAnd|LOr|LNot|LEqual|LNotEqual|LGreater|LGreaterEqual|LLess|LLessEqual|FindSetLeftBit|FindSetRightBit|Concatenate|ConcatenateResTemplate|Index|DerefOf|RefOf|CondRefOf|ObjectType|SizeOf|Match|Mid|ToBuffer|ToDecimalString|ToHexString|ToInteger|ToString|ToUUID|ToBCD|FromBCD|Unicode|EisaId|Notify|Sleep|Stall|Acquire|Release|Signal|Wait|Reset|Load|LoadTable|Unload|Timer|Debug|Printf|Fprintf|CreateBitField|CreateByteField|CreateWordField|CreateDWordField|CreateQWordField|CreateField|Offset|AccessAs|Connection|Include)\\b", "support.function.asl", 78, false },
+			{ "\\b(?:Memory24|Memory32|Memory32Fixed|IO|FixedIO|IRQ|IRQNoFlags|DMA|FixedDMA|Interrupt|Register|GpioInt|GpioIo|I2cSerialBus(?:V2)?|SpiSerialBus(?:V2)?|UartSerialBus(?:V2)?|WordBusNumber|WordIO|WordSpace|DWordIO|DWordMemory|DWordSpace|QWordIO|QWordMemory|QWordSpace|ExtendedIO|ExtendedMemory|ExtendedSpace|StartDependentFn|StartDependentFnNoPri|EndDependentFn|VendorLong|VendorShort)\\b", "support.function.resource.asl", 77, false },
+			{ "\\b(?:Arg[0-6]|Local[0-7])\\b", "variable.parameter.asl", 76, false },
+			{ "\\b(?:Zero|One|Ones|Revision)\\b", "constant.language.asl", 76, false },
+			{ "\\b(?:AnyAcc|ByteAcc|WordAcc|DWordAcc|QWordAcc|BufferAcc|Lock|NoLock|Preserve|WriteAsOnes|WriteAsZeros|Serialized|NotSerialized|SystemMemory|SystemIO|PCI_Config|EmbeddedControl|SMBus|SystemCMOS|PciBarTarget|IPMI|GeneralPurposeIo|GenericSerialBus|PCC|FFixedHW|UnknownObj|IntObj|StrObj|BuffObj|PkgObj|FieldUnitObj|DeviceObj|EventObj|MethodObj|MutexObj|OpRegionObj|PowerResObj|ProcessorObj|ThermalZoneObj|BuffFieldObj|DDBHandleObj|ResourceConsumer|ResourceProducer|PosDecode|SubDecode|MinFixed|MinNotFixed|MaxFixed|MaxNotFixed|Cacheable|NonCacheable|WriteCombining|Prefetchable|ReadWrite|ReadOnly|EntireRange|ISAOnlyRanges|NonISAOnlyRanges|DenseTranslation|SparseTranslation|TypeStatic|TypeTranslation|AddressRangeMemory|AddressRangeReserved|AddressRangeNVS|AddressRangeACPI|Decode16|Decode10|Edge|Level|ActiveHigh|ActiveLow|ActiveBoth|Shared|Exclusive|SharedAndWake|ExclusiveAndWake|Compatibility|BusMaster|NotBusMaster|Transfer8|Transfer16|Transfer8_16|MTR|MEQ|MLE|MLT|MGE|MGT)\\b", "constant.language.asl", 75, false },
+			{ "\\\\[_A-Za-z0-9\\.\\^]*", "entity.name.path.asl", 73, false },
+			{ "\\^+", "entity.name.path.asl", 73, false },
+			{ "\\b_[A-Z0-9][A-Z0-9_]{2}\\b", "entity.name.predefined.asl", 72, false },
+			{ "[+\\-*/%=<>!&|~]", "keyword.operator.asl", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.asl", 50, false },
+		};
+
+		rule_t const python_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.python", 100, false },
+			{ "\"\"\".*?\"\"\"", "string.quoted.triple.python", 100, false },
+			{ "'''.*?'''", "string.quoted.triple.python", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.python", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.python", 100, false },
+			{ "@[A-Za-z_][A-Za-z0-9_.]*", "entity.name.function.decorator.python", 90, false },
+			{ "\\bNone\\b", "constant.language.none.python", 85, false },
+			{ "\\bTrue\\b", "constant.language.boolean.true.python", 85, false },
+			{ "\\bFalse\\b", "constant.language.boolean.false.python", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.python", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.python", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.python", 85, false },
+			{ "\\breturn\\b", "keyword.return.python", 80, false },
+			{ "\\bif\\b", "keyword.conditional.python", 80, false },
+			{ "\\belif\\b", "keyword.conditional.python", 80, false },
+			{ "\\belse\\b", "keyword.conditional.python", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.python", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.python", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.python", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.python", 80, false },
+			{ "\\bpass\\b", "keyword.control.flow.python", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.python", 80, false },
+			{ "\\bexcept\\b", "keyword.control.exception.python", 80, false },
+			{ "\\bfinally\\b", "keyword.control.exception.python", 80, false },
+			{ "\\braise\\b", "keyword.control.exception.python", 80, false },
+			{ "\\bwith\\b", "keyword.control.context.python", 80, false },
+			{ "\\bas\\b", "keyword.control.python", 80, false },
+			{ "\\byield\\b", "keyword.control.flow.python", 80, false },
+			{ "\\bimport\\b", "keyword.control.import.python", 80, false },
+			{ "\\bfrom\\b", "keyword.control.import.python", 80, false },
+			{ "\\bglobal\\b", "keyword.other.python", 80, false },
+			{ "\\bnonlocal\\b", "keyword.other.python", 80, false },
+			{ "\\blambda\\b", "keyword.other.python", 80, false },
+			{ "\\basync\\b", "keyword.control.async.python", 80, false },
+			{ "\\bawait\\b", "keyword.control.async.python", 80, false },
+			{ "\\bdef\\b", "storage.type.function.python", 78, false },
+			{ "\\bclass\\b", "storage.type.class.python", 78, false },
+			{ "\\band\\b", "keyword.operator.logical.python", 76, false },
+			{ "\\bor\\b", "keyword.operator.logical.python", 76, false },
+			{ "\\bnot\\b", "keyword.operator.logical.python", 76, false },
+			{ "\\bin\\b", "keyword.operator.python", 76, false },
+			{ "\\bis\\b", "keyword.operator.python", 76, false },
+			{ "\\bself\\b", "variable.language.self.python", 75, false },
+			{ "\\bcls\\b", "variable.language.cls.python", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.python", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.python", 68, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?==[^=])", "variable.other.assignment.python", 60, false },
+			{ "\\*\\*|//|<<|>>|<=|>=|==|!=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|->|:=", "keyword.operator.python", 55, false },
+			{ "[+\\-*/%=<>!&|^~]", "keyword.operator.python", 55, false },
+			{ "[:,()\\[\\]{}]", "punctuation.python", 50, false },
+		};
+
+		rule_t const java_script_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.js", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.js", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.js", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.js", 100, false },
+			{ "`(?:\\\\.|[^\\\\`])*`", "string.template.js", 100, false },
+			{ "\\bnull\\b", "constant.language.null.js", 85, false },
+			{ "\\bundefined\\b", "constant.language.undefined.js", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.js", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.js", 85, false },
+			{ "\\bNaN\\b", "constant.language.nan.js", 85, false },
+			{ "\\bInfinity\\b", "constant.language.infinity.js", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.js", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.js", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.js", 85, false },
+			{ "\\breturn\\b", "keyword.return.js", 80, false },
+			{ "\\bif\\b", "keyword.conditional.js", 80, false },
+			{ "\\belse\\b", "keyword.conditional.js", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.js", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.js", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.js", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.js", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.js", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.js", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.js", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.js", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.js", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.js", 80, false },
+			{ "\\bfinally\\b", "keyword.control.exception.js", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.js", 80, false },
+			{ "\\btypeof\\b", "keyword.operator.typeof.js", 80, false },
+			{ "\\binstanceof\\b", "keyword.operator.instanceof.js", 80, false },
+			{ "\\bin\\b", "keyword.operator.in.js", 80, false },
+			{ "\\bof\\b", "keyword.operator.of.js", 80, false },
+			{ "\\bvoid\\b", "keyword.operator.void.js", 80, false },
+			{ "\\bdelete\\b", "keyword.operator.delete.js", 80, false },
+			{ "\\bnew\\b", "keyword.new.js", 80, false },
+			{ "\\byield\\b", "keyword.control.flow.js", 80, false },
+			{ "\\basync\\b", "keyword.control.async.js", 80, false },
+			{ "\\bawait\\b", "keyword.control.async.js", 80, false },
+			{ "\\bimport\\b", "keyword.control.import.js", 80, false },
+			{ "\\bexport\\b", "keyword.control.export.js", 80, false },
+			{ "\\bfrom\\b", "keyword.control.import.js", 80, false },
+			{ "\\bas\\b", "keyword.control.js", 80, false },
+			{ "\\bfunction\\b", "storage.type.function.js", 78, false },
+			{ "\\bclass\\b", "storage.type.class.js", 78, false },
+			{ "\\bextends\\b", "storage.modifier.extends.js", 78, false },
+			{ "\\bvar\\b", "storage.type.var.js", 78, false },
+			{ "\\blet\\b", "storage.type.let.js", 78, false },
+			{ "\\bconst\\b", "storage.type.const.js", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.js", 78, false },
+			{ "\\bget\\b", "storage.modifier.get.js", 78, false },
+			{ "\\bset\\b", "storage.modifier.set.js", 78, false },
+			{ "\\bthis\\b", "variable.language.this.js", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.js", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b(?=\\s*[({])", "entity.name.class.js", 70, false },
+			{ "\\b([a-zA-Z_$][A-Za-z0-9_$]*)\\s*(?=\\()", "entity.name.function.js", 68, false },
+			{ "\\.\\s*([a-zA-Z_$][A-Za-z0-9_$]*)\\s*(?=\\()", "entity.name.function.method.js", 68, false },
+			{ "\\.\\s*([a-zA-Z_$][A-Za-z0-9_$]*)\\b(?!\\s*\\()", "variable.other.member.js", 65, false },
+			{ "===|!==|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\?\\?|=>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.js", 55, false },
+			{ "[+\\-*/%=<>!&|^~?:]", "keyword.operator.js", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.js", 50, false },
+		};
+
+		rule_t const type_script_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.ts", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.ts", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.ts", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.ts", 100, false },
+			{ "`(?:\\\\.|[^\\\\`])*`", "string.template.ts", 100, false },
+			{ "\\bnull\\b", "constant.language.null.ts", 85, false },
+			{ "\\bundefined\\b", "constant.language.undefined.ts", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.ts", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.ts", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.ts", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.ts", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.ts", 85, false },
+			{ "\\breturn\\b", "keyword.return.ts", 80, false },
+			{ "\\bif\\b", "keyword.conditional.ts", 80, false },
+			{ "\\belse\\b", "keyword.conditional.ts", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.ts", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.ts", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.ts", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.ts", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.ts", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.ts", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.ts", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.ts", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.ts", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.ts", 80, false },
+			{ "\\bfinally\\b", "keyword.control.exception.ts", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.ts", 80, false },
+			{ "\\btypeof\\b", "keyword.operator.typeof.ts", 80, false },
+			{ "\\binstanceof\\b", "keyword.operator.instanceof.ts", 80, false },
+			{ "\\bin\\b", "keyword.operator.in.ts", 80, false },
+			{ "\\bof\\b", "keyword.operator.of.ts", 80, false },
+			{ "\\bnew\\b", "keyword.new.ts", 80, false },
+			{ "\\byield\\b", "keyword.control.flow.ts", 80, false },
+			{ "\\basync\\b", "keyword.control.async.ts", 80, false },
+			{ "\\bawait\\b", "keyword.control.async.ts", 80, false },
+			{ "\\bimport\\b", "keyword.control.import.ts", 80, false },
+			{ "\\bexport\\b", "keyword.control.export.ts", 80, false },
+			{ "\\bfrom\\b", "keyword.control.import.ts", 80, false },
+			{ "\\bas\\b", "keyword.control.ts", 80, false },
+			{ "\\bis\\b", "keyword.operator.is.ts", 80, false },
+			{ "\\bkeyof\\b", "keyword.operator.keyof.ts", 80, false },
+			{ "\\binfer\\b", "keyword.operator.infer.ts", 80, false },
+			{ "\\bfunction\\b", "storage.type.function.ts", 78, false },
+			{ "\\bclass\\b", "storage.type.class.ts", 78, false },
+			{ "\\binterface\\b", "storage.type.interface.ts", 78, false },
+			{ "\\btype\\b", "storage.type.type.ts", 78, false },
+			{ "\\benum\\b", "storage.type.enum.ts", 78, false },
+			{ "\\bnamespace\\b", "storage.type.namespace.ts", 78, false },
+			{ "\\bdeclare\\b", "storage.modifier.declare.ts", 78, false },
+			{ "\\bextends\\b", "storage.modifier.extends.ts", 78, false },
+			{ "\\bimplements\\b", "storage.modifier.implements.ts", 78, false },
+			{ "\\bvar\\b", "storage.type.var.ts", 78, false },
+			{ "\\blet\\b", "storage.type.let.ts", 78, false },
+			{ "\\bconst\\b", "storage.type.const.ts", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.ts", 78, false },
+			{ "\\bpublic\\b", "storage.modifier.public.ts", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.ts", 78, false },
+			{ "\\bprotected\\b", "storage.modifier.protected.ts", 78, false },
+			{ "\\breadonly\\b", "storage.modifier.readonly.ts", 78, false },
+			{ "\\babstract\\b", "storage.modifier.abstract.ts", 78, false },
+			{ "\\bstring\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bnumber\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bboolean\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bany\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bunknown\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bnever\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bvoid\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bobject\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bsymbol\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bbigint\\b", "support.storage.type.builtin.ts", 75, false },
+			{ "\\bthis\\b", "variable.language.this.ts", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.ts", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.ts", 70, false },
+			{ "\\b([a-z_$][A-Za-z0-9_$]*)\\s*(?=\\()", "entity.name.function.ts", 68, false },
+			{ "\\.\\s*([a-zA-Z_$][A-Za-z0-9_$]*)\\s*(?=\\()", "entity.name.function.method.ts", 68, false },
+			{ "\\.\\s*([a-zA-Z_$][A-Za-z0-9_$]*)\\b(?!\\s*\\()", "variable.other.member.ts", 65, false },
+			{ "===|!==|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\?\\?|=>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.ts", 55, false },
+			{ "[+\\-*/%=<>!&|^~?:]", "keyword.operator.ts", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.ts", 50, false },
+		};
+
+		rule_t const java_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.java", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.java", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.java", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.java", 100, false },
+			{ "@[A-Za-z_][A-Za-z0-9_]*", "storage.type.annotation.java", 90, false },
+			{ "\\bnull\\b", "constant.language.null.java", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.java", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.java", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.java", 85, false },
+			{ "\\b\\d+\\.\\d+[fFdD]?\\b", "constant.numeric.float.java", 85, false },
+			{ "\\b\\d+[lL]?\\b", "constant.numeric.java", 85, false },
+			{ "\\breturn\\b", "keyword.return.java", 80, false },
+			{ "\\bif\\b", "keyword.conditional.java", 80, false },
+			{ "\\belse\\b", "keyword.conditional.java", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.java", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.java", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.java", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.java", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.java", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.java", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.java", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.java", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.java", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.java", 80, false },
+			{ "\\bfinally\\b", "keyword.control.exception.java", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.java", 80, false },
+			{ "\\bthrows\\b", "keyword.control.exception.java", 80, false },
+			{ "\\bnew\\b", "keyword.new.java", 80, false },
+			{ "\\binstanceof\\b", "keyword.operator.instanceof.java", 80, false },
+			{ "\\bpackage\\b", "keyword.control.import.java", 80, false },
+			{ "\\bimport\\b", "keyword.control.import.java", 80, false },
+			{ "\\bassert\\b", "keyword.control.assert.java", 80, false },
+			{ "\\bclass\\b", "storage.type.class.java", 78, false },
+			{ "\\binterface\\b", "storage.type.interface.java", 78, false },
+			{ "\\benum\\b", "storage.type.enum.java", 78, false },
+			{ "\\bextends\\b", "storage.modifier.extends.java", 78, false },
+			{ "\\bimplements\\b", "storage.modifier.implements.java", 78, false },
+			{ "\\bpublic\\b", "storage.modifier.public.java", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.java", 78, false },
+			{ "\\bprotected\\b", "storage.modifier.protected.java", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.java", 78, false },
+			{ "\\bfinal\\b", "storage.modifier.final.java", 78, false },
+			{ "\\babstract\\b", "storage.modifier.abstract.java", 78, false },
+			{ "\\bsynchronized\\b", "storage.modifier.synchronized.java", 78, false },
+			{ "\\bvolatile\\b", "storage.modifier.volatile.java", 78, false },
+			{ "\\btransient\\b", "storage.modifier.transient.java", 78, false },
+			{ "\\bnative\\b", "storage.modifier.native.java", 78, false },
+			{ "\\bvoid\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bbyte\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bshort\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bint\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\blong\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bfloat\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bdouble\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bboolean\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bchar\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bvar\\b", "support.storage.type.builtin.java", 75, false },
+			{ "\\bthis\\b", "variable.language.this.java", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.java", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.java", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.java", 68, false },
+			{ "\\.\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.java", 65, false },
+			{ "\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.java", 55, false },
+			{ "[+\\-*/%=<>!&|^~]", "keyword.operator.java", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.java", 50, false },
+		};
+
+		rule_t const c_sharp_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.cs", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.cs", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.cs", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.cs", 100, false },
+			{ "\\[[A-Za-z_][A-Za-z0-9_]*\\]", "storage.type.attribute.cs", 90, false },
+			{ "\\bnull\\b", "constant.language.null.cs", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.cs", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.cs", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.cs", 85, false },
+			{ "\\b\\d+\\.\\d+[fFdDmM]?\\b", "constant.numeric.float.cs", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.cs", 85, false },
+			{ "\\breturn\\b", "keyword.return.cs", 80, false },
+			{ "\\bif\\b", "keyword.conditional.cs", 80, false },
+			{ "\\belse\\b", "keyword.conditional.cs", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.cs", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.cs", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.cs", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.cs", 80, false },
+			{ "\\bforeach\\b", "keyword.control.loop.cs", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.cs", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.cs", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.cs", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.cs", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.cs", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.cs", 80, false },
+			{ "\\bfinally\\b", "keyword.control.exception.cs", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.cs", 80, false },
+			{ "\\bnew\\b", "keyword.new.cs", 80, false },
+			{ "\\busing\\b", "keyword.control.import.cs", 80, false },
+			{ "\\bnamespace\\b", "keyword.control.namespace.cs", 80, false },
+			{ "\\btypeof\\b", "keyword.operator.typeof.cs", 80, false },
+			{ "\\bsizeof\\b", "keyword.operator.sizeof.cs", 80, false },
+			{ "\\bis\\b", "keyword.operator.is.cs", 80, false },
+			{ "\\bas\\b", "keyword.operator.as.cs", 80, false },
+			{ "\\bawait\\b", "keyword.control.async.cs", 80, false },
+			{ "\\byield\\b", "keyword.control.flow.cs", 80, false },
+			{ "\\block\\b", "keyword.control.lock.cs", 80, false },
+			{ "\\bclass\\b", "storage.type.class.cs", 78, false },
+			{ "\\bstruct\\b", "storage.type.struct.cs", 78, false },
+			{ "\\binterface\\b", "storage.type.interface.cs", 78, false },
+			{ "\\benum\\b", "storage.type.enum.cs", 78, false },
+			{ "\\bdelegate\\b", "storage.type.delegate.cs", 78, false },
+			{ "\\bevent\\b", "storage.type.event.cs", 78, false },
+			{ "\\bpublic\\b", "storage.modifier.public.cs", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.cs", 78, false },
+			{ "\\bprotected\\b", "storage.modifier.protected.cs", 78, false },
+			{ "\\binternal\\b", "storage.modifier.internal.cs", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.cs", 78, false },
+			{ "\\breadonly\\b", "storage.modifier.readonly.cs", 78, false },
+			{ "\\bconst\\b", "storage.modifier.const.cs", 78, false },
+			{ "\\bvirtual\\b", "storage.modifier.virtual.cs", 78, false },
+			{ "\\boverride\\b", "storage.modifier.override.cs", 78, false },
+			{ "\\babstract\\b", "storage.modifier.abstract.cs", 78, false },
+			{ "\\bsealed\\b", "storage.modifier.sealed.cs", 78, false },
+			{ "\\bpartial\\b", "storage.modifier.partial.cs", 78, false },
+			{ "\\basync\\b", "storage.modifier.async.cs", 78, false },
+			{ "\\bvoid\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bbyte\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bsbyte\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bshort\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bushort\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bint\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\buint\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\blong\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bulong\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bfloat\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bdouble\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bdecimal\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bbool\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bchar\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bstring\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bobject\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bdynamic\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bvar\\b", "support.storage.type.builtin.cs", 75, false },
+			{ "\\bthis\\b", "variable.language.this.cs", 75, false },
+			{ "\\bbase\\b", "variable.language.base.cs", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.cs", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.cs", 68, false },
+			{ "\\.\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.cs", 65, false },
+			{ "\\?\\?|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||=>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.cs", 55, false },
+			{ "[+\\-*/%=<>!&|^~?:]", "keyword.operator.cs", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.cs", 50, false },
+		};
+
+		rule_t const objective_c_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.objc", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.objc", 100, false },
+			{ "@\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.nsstring.objc", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.objc", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.objc", 100, false },
+			{ "#\\s*import\\s*<[^>]+>", "string.other.lt-gt.include.objc", 90, false },
+			{ "#\\s*import\\s*\"[^\"]+\"", "keyword.directive.import.objc", 90, false },
+			{ "#\\s*include\\b", "keyword.control.directive.include.objc", 90, false },
+			{ "#\\s*define\\b", "keyword.control.directive.define.objc", 90, false },
+			{ "#\\s*ifdef\\b", "keyword.control.directive.objc", 90, false },
+			{ "#\\s*ifndef\\b", "keyword.control.directive.objc", 90, false },
+			{ "#\\s*endif\\b", "keyword.control.directive.objc", 90, false },
+			{ "#\\s*pragma\\b", "keyword.control.directive.objc", 90, false },
+			{ "@interface\\b", "keyword.control.interface.objc", 88, false },
+			{ "@implementation\\b", "keyword.control.implementation.objc", 88, false },
+			{ "@end\\b", "keyword.control.end.objc", 88, false },
+			{ "@property\\b", "keyword.control.property.objc", 88, false },
+			{ "@synthesize\\b", "keyword.control.synthesize.objc", 88, false },
+			{ "@protocol\\b", "keyword.control.protocol.objc", 88, false },
+			{ "@selector\\b", "keyword.control.selector.objc", 88, false },
+			{ "@encode\\b", "keyword.control.encode.objc", 88, false },
+			{ "@try\\b", "keyword.control.exception.objc", 88, false },
+			{ "@catch\\b", "keyword.control.exception.objc", 88, false },
+			{ "@finally\\b", "keyword.control.exception.objc", 88, false },
+			{ "@throw\\b", "keyword.control.exception.objc", 88, false },
+			{ "@synchronized\\b", "keyword.control.synchronized.objc", 88, false },
+			{ "@autoreleasepool\\b", "keyword.control.autoreleasepool.objc", 88, false },
+			{ "@class\\b", "keyword.control.class.objc", 88, false },
+			{ "\\bnil\\b", "constant.language.nil.objc", 85, false },
+			{ "\\bNULL\\b", "constant.language.null.objc", 85, false },
+			{ "\\bYES\\b", "constant.language.boolean.true.objc", 85, false },
+			{ "\\bNO\\b", "constant.language.boolean.false.objc", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.objc", 85, false },
+			{ "\\b\\d+\\.\\d+[fF]?\\b", "constant.numeric.float.objc", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.objc", 85, false },
+			{ "\\breturn\\b", "keyword.return.objc", 80, false },
+			{ "\\bif\\b", "keyword.conditional.objc", 80, false },
+			{ "\\belse\\b", "keyword.conditional.objc", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.objc", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.objc", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.objc", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.objc", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.objc", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.objc", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.objc", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.objc", 80, false },
+			{ "\\bstatic\\b", "storage.modifier.static.objc", 78, false },
+			{ "\\bconst\\b", "storage.modifier.const.objc", 78, false },
+			{ "\\bIBOutlet\\b", "storage.modifier.iboutlet.objc", 78, false },
+			{ "\\bIBAction\\b", "storage.modifier.ibaction.objc", 78, false },
+			{ "\\bstrong\\b", "storage.modifier.strong.objc", 78, false },
+			{ "\\bweak\\b", "storage.modifier.weak.objc", 78, false },
+			{ "\\bnonatomic\\b", "storage.modifier.nonatomic.objc", 78, false },
+			{ "\\batomic\\b", "storage.modifier.atomic.objc", 78, false },
+			{ "\\breadonly\\b", "storage.modifier.readonly.objc", 78, false },
+			{ "\\breadwrite\\b", "storage.modifier.readwrite.objc", 78, false },
+			{ "\\bvoid\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bint\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bchar\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bfloat\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bdouble\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bBOOL\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bid\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\binstancetype\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bSEL\\b", "support.storage.type.builtin.objc", 75, false },
+			{ "\\bself\\b", "variable.language.self.objc", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.objc", 75, false },
+			{ "\\b(NS[A-Za-z0-9_]*|UI[A-Za-z0-9_]*|[A-Z][A-Za-z0-9_]*)\\b(?=\\s*[*:({])", "entity.name.class.objc", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.objc", 68, false },
+			{ "\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.objc", 55, false },
+			{ "[+\\-*/%=<>!&|^~]", "keyword.operator.objc", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.objc", 50, false },
+		};
+
+		rule_t const swift_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.swift", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.swift", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.swift", 100, false },
+			{ "@[A-Za-z_][A-Za-z0-9_]*", "storage.type.attribute.swift", 90, false },
+			{ "\\bnil\\b", "constant.language.nil.swift", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.swift", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.swift", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.swift", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.swift", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.swift", 85, false },
+			{ "\\breturn\\b", "keyword.return.swift", 80, false },
+			{ "\\bif\\b", "keyword.conditional.swift", 80, false },
+			{ "\\belse\\b", "keyword.conditional.swift", 80, false },
+			{ "\\bguard\\b", "keyword.conditional.guard.swift", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.swift", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.swift", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.swift", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.swift", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.swift", 80, false },
+			{ "\\brepeat\\b", "keyword.control.loop.swift", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.swift", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.swift", 80, false },
+			{ "\\bfallthrough\\b", "keyword.control.flow.swift", 80, false },
+			{ "\\bdo\\b", "keyword.control.exception.swift", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.swift", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.swift", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.swift", 80, false },
+			{ "\\bthrows\\b", "keyword.control.exception.swift", 80, false },
+			{ "\\bdefer\\b", "keyword.control.defer.swift", 80, false },
+			{ "\\bimport\\b", "keyword.control.import.swift", 80, false },
+			{ "\\bas\\b", "keyword.operator.as.swift", 80, false },
+			{ "\\bis\\b", "keyword.operator.is.swift", 80, false },
+			{ "\\bin\\b", "keyword.operator.in.swift", 80, false },
+			{ "\\bwhere\\b", "keyword.other.where.swift", 80, false },
+			{ "\\basync\\b", "keyword.control.async.swift", 80, false },
+			{ "\\bawait\\b", "keyword.control.async.swift", 80, false },
+			{ "\\bfunc\\b", "storage.type.function.swift", 78, false },
+			{ "\\bclass\\b", "storage.type.class.swift", 78, false },
+			{ "\\bstruct\\b", "storage.type.struct.swift", 78, false },
+			{ "\\benum\\b", "storage.type.enum.swift", 78, false },
+			{ "\\bprotocol\\b", "storage.type.protocol.swift", 78, false },
+			{ "\\bextension\\b", "storage.type.extension.swift", 78, false },
+			{ "\\btypealias\\b", "storage.type.typealias.swift", 78, false },
+			{ "\\bvar\\b", "storage.type.var.swift", 78, false },
+			{ "\\blet\\b", "storage.type.let.swift", 78, false },
+			{ "\\bpublic\\b", "storage.modifier.public.swift", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.swift", 78, false },
+			{ "\\binternal\\b", "storage.modifier.internal.swift", 78, false },
+			{ "\\bfileprivate\\b", "storage.modifier.fileprivate.swift", 78, false },
+			{ "\\bopen\\b", "storage.modifier.open.swift", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.swift", 78, false },
+			{ "\\bfinal\\b", "storage.modifier.final.swift", 78, false },
+			{ "\\boverride\\b", "storage.modifier.override.swift", 78, false },
+			{ "\\bmutating\\b", "storage.modifier.mutating.swift", 78, false },
+			{ "\\blazy\\b", "storage.modifier.lazy.swift", 78, false },
+			{ "\\bweak\\b", "storage.modifier.weak.swift", 78, false },
+			{ "\\bunowned\\b", "storage.modifier.unowned.swift", 78, false },
+			{ "\\binout\\b", "storage.modifier.inout.swift", 78, false },
+			{ "\\binit\\b", "storage.type.function.init.swift", 78, false },
+			{ "\\bdeinit\\b", "storage.type.function.deinit.swift", 78, false },
+			{ "\\bInt\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bDouble\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bFloat\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bBool\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bString\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bCharacter\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bArray\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bDictionary\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bSet\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bOptional\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bAny\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bAnyObject\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bVoid\\b", "support.storage.type.builtin.swift", 75, false },
+			{ "\\bself\\b", "variable.language.self.swift", 75, false },
+			{ "\\bSelf\\b", "variable.language.self.swift", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.swift", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.swift", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.swift", 68, false },
+			{ "\\.\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.swift", 65, false },
+			{ "\\?\\?|\\.\\.\\.|\\.\\.<|->|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.swift", 55, false },
+			{ "[+\\-*/%=<>!&|^~?:]", "keyword.operator.swift", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.swift", 50, false },
+		};
+
+		rule_t const rust_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.rust", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.rust", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.rust", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.rust", 100, false },
+			{ "#!?\\[[^\\]]*\\]", "storage.type.attribute.rust", 90, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*!)", "entity.name.function.macro.rust", 88, false },
+			{ "\\bNone\\b", "constant.language.none.rust", 85, false },
+			{ "\\bSome\\b", "support.function.some.rust", 85, false },
+			{ "\\bOk\\b", "support.function.ok.rust", 85, false },
+			{ "\\bErr\\b", "support.function.err.rust", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.rust", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.rust", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.rust", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.rust", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.rust", 85, false },
+			{ "\\breturn\\b", "keyword.return.rust", 80, false },
+			{ "\\bif\\b", "keyword.conditional.rust", 80, false },
+			{ "\\belse\\b", "keyword.conditional.rust", 80, false },
+			{ "\\bmatch\\b", "keyword.conditional.match.rust", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.rust", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.rust", 80, false },
+			{ "\\bloop\\b", "keyword.control.loop.rust", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.rust", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.rust", 80, false },
+			{ "\\buse\\b", "keyword.control.import.rust", 80, false },
+			{ "\\bmod\\b", "keyword.control.module.rust", 80, false },
+			{ "\\bas\\b", "keyword.operator.as.rust", 80, false },
+			{ "\\bwhere\\b", "keyword.other.where.rust", 80, false },
+			{ "\\bmove\\b", "keyword.other.move.rust", 80, false },
+			{ "\\bref\\b", "keyword.other.ref.rust", 80, false },
+			{ "\\bunsafe\\b", "keyword.other.unsafe.rust", 80, false },
+			{ "\\bextern\\b", "keyword.other.extern.rust", 80, false },
+			{ "\\basync\\b", "keyword.control.async.rust", 80, false },
+			{ "\\bawait\\b", "keyword.control.async.rust", 80, false },
+			{ "\\bin\\b", "keyword.operator.in.rust", 80, false },
+			{ "\\bfn\\b", "storage.type.function.rust", 78, false },
+			{ "\\blet\\b", "storage.type.let.rust", 78, false },
+			{ "\\bmut\\b", "storage.modifier.mut.rust", 78, false },
+			{ "\\bconst\\b", "storage.modifier.const.rust", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.rust", 78, false },
+			{ "\\bstruct\\b", "storage.type.struct.rust", 78, false },
+			{ "\\benum\\b", "storage.type.enum.rust", 78, false },
+			{ "\\bimpl\\b", "storage.type.impl.rust", 78, false },
+			{ "\\btrait\\b", "storage.type.trait.rust", 78, false },
+			{ "\\bpub\\b", "storage.modifier.pub.rust", 78, false },
+			{ "\\bcrate\\b", "storage.modifier.crate.rust", 78, false },
+			{ "\\btype\\b", "storage.type.type.rust", 78, false },
+			{ "\\bdyn\\b", "storage.modifier.dyn.rust", 78, false },
+			{ "\\bi8\\b|\\bi16\\b|\\bi32\\b|\\bi64\\b|\\bi128\\b|\\bisize\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bu8\\b|\\bu16\\b|\\bu32\\b|\\bu64\\b|\\bu128\\b|\\busize\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bf32\\b|\\bf64\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bbool\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bchar\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bstr\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bString\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bVec\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bOption\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bResult\\b", "support.storage.type.builtin.rust", 75, false },
+			{ "\\bself\\b", "variable.language.self.rust", 75, false },
+			{ "\\bSelf\\b", "variable.language.self.rust", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.rust", 75, false },
+			{ "'[A-Za-z_][A-Za-z0-9_]*\\b", "storage.modifier.lifetime.rust", 72, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.rust", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.rust", 68, false },
+			{ "\\.\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.rust", 65, false },
+			{ "->|=>|::|\\.\\.=|\\.\\.|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.rust", 55, false },
+			{ "[+\\-*/%=<>!&|^~?:]", "keyword.operator.rust", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.rust", 50, false },
+		};
+
+		rule_t const go_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.go", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.go", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.go", 100, false },
+			{ "`[^`]*`", "string.quoted.raw.go", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.go", 100, false },
+			{ "\\bnil\\b", "constant.language.nil.go", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.go", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.go", 85, false },
+			{ "\\biota\\b", "constant.language.iota.go", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.go", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.go", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.go", 85, false },
+			{ "\\breturn\\b", "keyword.return.go", 80, false },
+			{ "\\bif\\b", "keyword.conditional.go", 80, false },
+			{ "\\belse\\b", "keyword.conditional.go", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.go", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.go", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.go", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.go", 80, false },
+			{ "\\brange\\b", "keyword.control.loop.range.go", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.go", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.go", 80, false },
+			{ "\\bgoto\\b", "keyword.control.flow.go", 80, false },
+			{ "\\bfallthrough\\b", "keyword.control.flow.go", 80, false },
+			{ "\\bdefer\\b", "keyword.control.defer.go", 80, false },
+			{ "\\bgo\\b", "keyword.control.goroutine.go", 80, false },
+			{ "\\bselect\\b", "keyword.control.select.go", 80, false },
+			{ "\\bpackage\\b", "keyword.control.package.go", 80, false },
+			{ "\\bimport\\b", "keyword.control.import.go", 80, false },
+			{ "\\bchan\\b", "keyword.other.chan.go", 80, false },
+			{ "\\bfunc\\b", "storage.type.function.go", 78, false },
+			{ "\\bvar\\b", "storage.type.var.go", 78, false },
+			{ "\\bconst\\b", "storage.type.const.go", 78, false },
+			{ "\\btype\\b", "storage.type.type.go", 78, false },
+			{ "\\bstruct\\b", "storage.type.struct.go", 78, false },
+			{ "\\binterface\\b", "storage.type.interface.go", 78, false },
+			{ "\\bmap\\b", "storage.type.map.go", 78, false },
+			{ "\\bbool\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\bstring\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\bint\\b|\\bint8\\b|\\bint16\\b|\\bint32\\b|\\bint64\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\buint\\b|\\buint8\\b|\\buint16\\b|\\buint32\\b|\\buint64\\b|\\buintptr\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\bbyte\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\brune\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\bfloat32\\b|\\bfloat64\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\bcomplex64\\b|\\bcomplex128\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\berror\\b", "support.storage.type.builtin.go", 75, false },
+			{ "\\bmake\\b|\\bnew\\b|\\blen\\b|\\bcap\\b|\\bappend\\b|\\bcopy\\b|\\bpanic\\b|\\brecover\\b", "support.function.builtin.go", 73, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.go", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.go", 68, false },
+			{ "\\.\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.go", 65, false },
+			{ ":=|<-|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.go", 55, false },
+			{ "[+\\-*/%=<>!&|^~]", "keyword.operator.go", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.go", 50, false },
+		};
+
+		rule_t const php_rules[] =
+		{
+			{ "//[^\n]*", "comment.line.php", 100, false },
+			{ "#[^\n]*", "comment.line.php", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.php", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.php", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.php", 100, false },
+			{ "<\\?php\\b|\\?>", "punctuation.section.embedded.php", 95, false },
+			{ "\\$[A-Za-z_][A-Za-z0-9_]*", "variable.other.php", 90, false },
+			{ "\\bnull\\b", "constant.language.null.php", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.php", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.php", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.php", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.php", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.php", 85, false },
+			{ "\\breturn\\b", "keyword.return.php", 80, false },
+			{ "\\bif\\b", "keyword.conditional.php", 80, false },
+			{ "\\belseif\\b", "keyword.conditional.php", 80, false },
+			{ "\\belse\\b", "keyword.conditional.php", 80, false },
+			{ "\\bswitch\\b", "keyword.conditional.php", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.php", 80, false },
+			{ "\\bdefault\\b", "keyword.conditional.php", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.php", 80, false },
+			{ "\\bforeach\\b", "keyword.control.loop.php", 80, false },
+			{ "\\bas\\b", "keyword.control.loop.php", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.php", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.php", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.php", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.php", 80, false },
+			{ "\\btry\\b", "keyword.control.exception.php", 80, false },
+			{ "\\bcatch\\b", "keyword.control.exception.php", 80, false },
+			{ "\\bfinally\\b", "keyword.control.exception.php", 80, false },
+			{ "\\bthrow\\b", "keyword.control.exception.php", 80, false },
+			{ "\\bnew\\b", "keyword.new.php", 80, false },
+			{ "\\becho\\b", "keyword.control.echo.php", 80, false },
+			{ "\\bprint\\b", "keyword.control.print.php", 80, false },
+			{ "\\brequire\\b", "keyword.control.import.php", 80, false },
+			{ "\\brequire_once\\b", "keyword.control.import.php", 80, false },
+			{ "\\binclude\\b", "keyword.control.import.php", 80, false },
+			{ "\\binclude_once\\b", "keyword.control.import.php", 80, false },
+			{ "\\bnamespace\\b", "keyword.control.namespace.php", 80, false },
+			{ "\\buse\\b", "keyword.control.use.php", 80, false },
+			{ "\\bglobal\\b", "keyword.other.global.php", 80, false },
+			{ "\\binstanceof\\b", "keyword.operator.instanceof.php", 80, false },
+			{ "\\bisset\\b|\\bunset\\b|\\bempty\\b", "support.function.php", 80, false },
+			{ "\\bfunction\\b", "storage.type.function.php", 78, false },
+			{ "\\bclass\\b", "storage.type.class.php", 78, false },
+			{ "\\binterface\\b", "storage.type.interface.php", 78, false },
+			{ "\\btrait\\b", "storage.type.trait.php", 78, false },
+			{ "\\bextends\\b", "storage.modifier.extends.php", 78, false },
+			{ "\\bimplements\\b", "storage.modifier.implements.php", 78, false },
+			{ "\\bpublic\\b", "storage.modifier.public.php", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.php", 78, false },
+			{ "\\bprotected\\b", "storage.modifier.protected.php", 78, false },
+			{ "\\bstatic\\b", "storage.modifier.static.php", 78, false },
+			{ "\\bfinal\\b", "storage.modifier.final.php", 78, false },
+			{ "\\babstract\\b", "storage.modifier.abstract.php", 78, false },
+			{ "\\bconst\\b", "storage.modifier.const.php", 78, false },
+			{ "\\bthis\\b", "variable.language.this.php", 75, false },
+			{ "\\bself\\b", "variable.language.self.php", 75, false },
+			{ "\\bparent\\b", "variable.language.parent.php", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.php", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.php", 68, false },
+			{ "->\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.php", 65, false },
+			{ "::\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b", "variable.other.member.static.php", 65, false },
+			{ "===|!==|<=>|\\?\\?|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||->|=>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.php", 55, false },
+			{ "[+\\-*/%=<>!&|^~.?:]", "keyword.operator.php", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.php", 50, false },
+		};
+
+		rule_t const ruby_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.ruby", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.ruby", 100, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.ruby", 100, false },
+			{ ":[A-Za-z_][A-Za-z0-9_]*[?!]?", "constant.other.symbol.ruby", 90, false },
+			{ "@@[A-Za-z_][A-Za-z0-9_]*", "variable.other.classvariable.ruby", 88, false },
+			{ "@[A-Za-z_][A-Za-z0-9_]*", "variable.other.instance.ruby", 88, false },
+			{ "\\$[A-Za-z_][A-Za-z0-9_]*", "variable.other.global.ruby", 88, false },
+			{ "\\bnil\\b", "constant.language.nil.ruby", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.ruby", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.ruby", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.ruby", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.ruby", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.ruby", 85, false },
+			{ "\\breturn\\b", "keyword.return.ruby", 80, false },
+			{ "\\bif\\b", "keyword.conditional.ruby", 80, false },
+			{ "\\belsif\\b", "keyword.conditional.ruby", 80, false },
+			{ "\\belse\\b", "keyword.conditional.ruby", 80, false },
+			{ "\\bunless\\b", "keyword.conditional.ruby", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.ruby", 80, false },
+			{ "\\bwhen\\b", "keyword.conditional.ruby", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.ruby", 80, false },
+			{ "\\buntil\\b", "keyword.control.loop.ruby", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.ruby", 80, false },
+			{ "\\bin\\b", "keyword.control.loop.ruby", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.ruby", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.ruby", 80, false },
+			{ "\\bnext\\b", "keyword.control.flow.ruby", 80, false },
+			{ "\\bredo\\b", "keyword.control.flow.ruby", 80, false },
+			{ "\\bretry\\b", "keyword.control.flow.ruby", 80, false },
+			{ "\\byield\\b", "keyword.control.flow.ruby", 80, false },
+			{ "\\bbegin\\b", "keyword.control.exception.ruby", 80, false },
+			{ "\\brescue\\b", "keyword.control.exception.ruby", 80, false },
+			{ "\\bensure\\b", "keyword.control.exception.ruby", 80, false },
+			{ "\\braise\\b", "keyword.control.exception.ruby", 80, false },
+			{ "\\brequire\\b", "keyword.control.import.ruby", 80, false },
+			{ "\\brequire_relative\\b", "keyword.control.import.ruby", 80, false },
+			{ "\\binclude\\b", "keyword.control.include.ruby", 80, false },
+			{ "\\bextend\\b", "keyword.control.extend.ruby", 80, false },
+			{ "\\bmodule_function\\b", "keyword.other.ruby", 80, false },
+			{ "\\bend\\b", "keyword.control.end.ruby", 80, false },
+			{ "\\bdef\\b", "storage.type.function.ruby", 78, false },
+			{ "\\bclass\\b", "storage.type.class.ruby", 78, false },
+			{ "\\bmodule\\b", "storage.type.module.ruby", 78, false },
+			{ "\\battr_accessor\\b", "storage.modifier.attr.ruby", 78, false },
+			{ "\\battr_reader\\b", "storage.modifier.attr.ruby", 78, false },
+			{ "\\battr_writer\\b", "storage.modifier.attr.ruby", 78, false },
+			{ "\\bprivate\\b", "storage.modifier.private.ruby", 78, false },
+			{ "\\bpublic\\b", "storage.modifier.public.ruby", 78, false },
+			{ "\\bprotected\\b", "storage.modifier.protected.ruby", 78, false },
+			{ "\\blambda\\b", "storage.type.function.lambda.ruby", 78, false },
+			{ "\\bproc\\b", "storage.type.function.proc.ruby", 78, false },
+			{ "\\bself\\b", "variable.language.self.ruby", 75, false },
+			{ "\\bsuper\\b", "variable.language.super.ruby", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.ruby", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*[?!]?)\\s*(?=\\()", "entity.name.function.ruby", 68, false },
+			{ "\\.\\s*([a-zA-Z_][A-Za-z0-9_]*[?!]?)\\b", "variable.other.member.ruby", 65, false },
+			{ "<=>|===|=~|\\.\\.\\.|\\.\\.|\\+\\+|--|<<|>>|<=|>=|==|!=|&&|\\|\\||=>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=", "keyword.operator.ruby", 55, false },
+			{ "[+\\-*/%=<>!&|^~?:]", "keyword.operator.ruby", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.ruby", 50, false },
+		};
+
+		rule_t const shell_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.shell", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.shell", 100, false },
+			{ "'[^']*'", "string.quoted.single.shell", 100, false },
+			{ "\\$\\{[^}]*\\}", "variable.other.braced.shell", 90, false },
+			{ "\\$\\([^)]*\\)", "variable.other.subshell.shell", 90, false },
+			{ "\\$[A-Za-z_][A-Za-z0-9_]*", "variable.other.shell", 90, false },
+			{ "\\$[0-9@#?*!$-]", "variable.other.special.shell", 90, false },
+			{ "^#!.*", "comment.line.shebang.shell", 95, false },
+			{ "\\bif\\b", "keyword.conditional.shell", 80, false },
+			{ "\\bthen\\b", "keyword.conditional.shell", 80, false },
+			{ "\\belif\\b", "keyword.conditional.shell", 80, false },
+			{ "\\belse\\b", "keyword.conditional.shell", 80, false },
+			{ "\\bfi\\b", "keyword.conditional.shell", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.shell", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.shell", 80, false },
+			{ "\\buntil\\b", "keyword.control.loop.shell", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.shell", 80, false },
+			{ "\\bdone\\b", "keyword.control.loop.shell", 80, false },
+			{ "\\bcase\\b", "keyword.conditional.shell", 80, false },
+			{ "\\besac\\b", "keyword.conditional.shell", 80, false },
+			{ "\\bin\\b", "keyword.other.shell", 80, false },
+			{ "\\bfunction\\b", "storage.type.function.shell", 80, false },
+			{ "\\breturn\\b", "keyword.return.shell", 80, false },
+			{ "\\bexit\\b", "keyword.control.flow.shell", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.shell", 80, false },
+			{ "\\bcontinue\\b", "keyword.control.flow.shell", 80, false },
+			{ "\\bexport\\b", "storage.modifier.export.shell", 80, false },
+			{ "\\blocal\\b", "storage.modifier.local.shell", 80, false },
+			{ "\\breadonly\\b", "storage.modifier.readonly.shell", 80, false },
+			{ "\\bdeclare\\b", "storage.type.declare.shell", 80, false },
+			{ "\\bunset\\b", "keyword.other.shell", 80, false },
+			{ "\\bshift\\b", "keyword.other.shell", 80, false },
+			{ "\\btrap\\b", "keyword.other.shell", 80, false },
+			{ "\\beval\\b", "keyword.other.shell", 80, false },
+			{ "\\bexec\\b", "keyword.other.shell", 80, false },
+			{ "\\bsource\\b", "keyword.control.import.shell", 80, false },
+			{ "\\becho\\b|\\bcd\\b|\\bls\\b|\\bgrep\\b|\\bawk\\b|\\bsed\\b|\\bprintf\\b|\\btest\\b", "support.function.builtin.shell", 73, false },
+			{ "\\b([a-zA-Z_][A-Za-z0-9_]*)\\s*\\(\\)\\s*\\{", "entity.name.function.shell", 68, false },
+			{ "&&|\\|\\||>>|<<|==|!=|-eq|-ne|-lt|-gt|-le|-ge", "keyword.operator.shell", 55, false },
+			{ "[|&;<>=!]", "keyword.operator.shell", 55, false },
+			{ "[()\\[\\]{}]", "punctuation.shell", 50, false },
+		};
+
+		rule_t const json_rules[] =
+		{
+			{ "\"(?:\\\\.|[^\\\\\"])*\"(?=\\s*:)", "support.type.property-name.json", 95, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.json", 90, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.json", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.json", 85, false },
+			{ "\\bnull\\b", "constant.language.null.json", 85, false },
+			{ "-?\\b\\d+\\.\\d+([eE][+-]?\\d+)?\\b", "constant.numeric.float.json", 85, false },
+			{ "-?\\b\\d+([eE][+-]?\\d+)?\\b", "constant.numeric.json", 85, false },
+			{ "[{}\\[\\],:]", "punctuation.json", 50, false },
+		};
+
+		rule_t const xml_rules[] =
+		{
+			{ "<!--.*?-->", "comment.block.xml", 100, false },
+			{ "<!\\[CDATA\\[.*?\\]\\]>", "string.unquoted.cdata.xml", 98, false },
+			{ "<\\?[^?]*\\?>", "entity.other.processinginstruction.xml", 95, false },
+			{ "<!DOCTYPE[^>]*>", "entity.name.tag.doctype.xml", 95, false },
+			{ "\"[^\"]*\"", "string.quoted.double.xml", 90, false },
+			{ "'[^']*'", "string.quoted.single.xml", 90, false },
+			{ "</?\\s*([A-Za-z_][A-Za-z0-9_:.\\-]*)", "entity.name.tag.xml", 85, false },
+			{ "\\b([A-Za-z_][A-Za-z0-9_:.\\-]*)(?=\\s*=)", "entity.other.attribute-name.xml", 80, false },
+			{ "&[A-Za-z0-9#]+;", "constant.character.entity.xml", 75, false },
+			{ "[<>/=]", "punctuation.xml", 50, false },
+		};
+
+		rule_t const yaml_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.yaml", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.yaml", 95, false },
+			{ "'[^']*'", "string.quoted.single.yaml", 95, false },
+			{ "^\\s*([A-Za-z0-9_\\-\\.]+)\\s*(?=:)", "entity.name.tag.yaml", 90, false },
+			{ "&[A-Za-z0-9_\\-]+", "variable.other.anchor.yaml", 85, false },
+			{ "\\*[A-Za-z0-9_\\-]+", "variable.other.alias.yaml", 85, false },
+			{ "!![A-Za-z0-9_\\-:/]+", "storage.type.tag.yaml", 85, false },
+			{ "\\btrue\\b|\\bTrue\\b|\\bTRUE\\b", "constant.language.boolean.true.yaml", 80, false },
+			{ "\\bfalse\\b|\\bFalse\\b|\\bFALSE\\b", "constant.language.boolean.false.yaml", 80, false },
+			{ "\\bnull\\b|\\bNull\\b|\\bNULL\\b|~", "constant.language.null.yaml", 80, false },
+			{ "\\byes\\b|\\bYes\\b|\\bno\\b|\\bNo\\b", "constant.language.boolean.yaml", 80, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.yaml", 78, false },
+			{ "\\b\\d+\\b", "constant.numeric.yaml", 78, false },
+			{ "^\\s*-\\s", "punctuation.definition.list.yaml", 70, false },
+			{ "^---|^\\.\\.\\.", "punctuation.definition.document.yaml", 70, false },
+			{ "[:,\\[\\]{}]", "punctuation.yaml", 50, false },
+		};
+
+		rule_t const markdown_rules[] =
+		{
+			{ "```[^\n]*", "markup.raw.block.markdown", 100, false },
+			{ "`[^`]+`", "markup.inline.raw.markdown", 100, false },
+			{ "^#{1,6}\\s.*", "markup.heading.markdown", 95, false },
+			{ "^\\s*>\\s.*", "markup.quote.markdown", 90, false },
+			{ "!?\\[[^\\]]*\\]\\([^)]*\\)", "markup.underline.link.markdown", 85, false },
+			{ "\\*\\*[^*\n]+\\*\\*", "markup.bold.markdown", 80, false },
+			{ "__[^_\n]+__", "markup.bold.markdown", 80, false },
+			{ "\\*[^*\n]+\\*", "markup.italic.markdown", 78, false },
+			{ "_[^_\n]+_", "markup.italic.markdown", 78, false },
+			{ "^\\s*[-*+]\\s", "punctuation.definition.list.markdown", 70, false },
+			{ "^\\s*\\d+\\.\\s", "punctuation.definition.list.markdown", 70, false },
+			{ "^(---+|\\*\\*\\*+|___+)$", "punctuation.definition.thematicbreak.markdown", 65, false },
+			{ "[#>]", "punctuation.markdown", 50, false },
+		};
+
+		rule_t const sql_rules[] =
+		{
+			{ "--[^\n]*", "comment.line.sql", 100, false },
+			{ "/\\*.*?\\*/", "comment.block.sql", 100, false },
+			{ "'(?:''|[^'])*'", "string.quoted.single.sql", 100, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.sql", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.sql", 85, false },
+			{ "\\bSELECT\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bFROM\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bWHERE\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bINSERT\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bINTO\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bVALUES\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bUPDATE\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bSET\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bDELETE\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bCREATE\\b", "keyword.other.DDL.sql", 80, true },
+			{ "\\bTABLE\\b", "keyword.other.DDL.sql", 80, true },
+			{ "\\bALTER\\b", "keyword.other.DDL.sql", 80, true },
+			{ "\\bDROP\\b", "keyword.other.DDL.sql", 80, true },
+			{ "\\bJOIN\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bINNER\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bLEFT\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bRIGHT\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bOUTER\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bON\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bGROUP\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bBY\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bORDER\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bHAVING\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bLIMIT\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bOFFSET\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bAND\\b", "keyword.operator.logical.sql", 80, true },
+			{ "\\bOR\\b", "keyword.operator.logical.sql", 80, true },
+			{ "\\bNOT\\b", "keyword.operator.logical.sql", 80, true },
+			{ "\\bNULL\\b", "constant.language.null.sql", 80, true },
+			{ "\\bIS\\b", "keyword.operator.sql", 80, true },
+			{ "\\bIN\\b", "keyword.operator.sql", 80, true },
+			{ "\\bLIKE\\b", "keyword.operator.sql", 80, true },
+			{ "\\bBETWEEN\\b", "keyword.operator.sql", 80, true },
+			{ "\\bAS\\b", "keyword.other.alias.sql", 80, true },
+			{ "\\bDISTINCT\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bUNION\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bALL\\b", "keyword.other.DML.sql", 80, true },
+			{ "\\bEXISTS\\b", "keyword.operator.sql", 80, true },
+			{ "\\bCASE\\b", "keyword.conditional.sql", 80, true },
+			{ "\\bWHEN\\b", "keyword.conditional.sql", 80, true },
+			{ "\\bTHEN\\b", "keyword.conditional.sql", 80, true },
+			{ "\\bEND\\b", "keyword.conditional.sql", 80, true },
+			{ "\\bPRIMARY\\b", "storage.modifier.sql", 80, true },
+			{ "\\bKEY\\b", "storage.modifier.sql", 80, true },
+			{ "\\bFOREIGN\\b", "storage.modifier.sql", 80, true },
+			{ "\\bREFERENCES\\b", "storage.modifier.sql", 80, true },
+			{ "\\bDEFAULT\\b", "storage.modifier.sql", 80, true },
+			{ "\\bUNIQUE\\b", "storage.modifier.sql", 80, true },
+			{ "\\bINDEX\\b", "storage.modifier.sql", 80, true },
+			{ "\\bVIEW\\b", "keyword.other.DDL.sql", 80, true },
+			{ "\\bBEGIN\\b", "keyword.control.transaction.sql", 80, true },
+			{ "\\bCOMMIT\\b", "keyword.control.transaction.sql", 80, true },
+			{ "\\bROLLBACK\\b", "keyword.control.transaction.sql", 80, true },
+			{ "\\bINT\\b|\\bINTEGER\\b|\\bVARCHAR\\b|\\bCHAR\\b|\\bTEXT\\b|\\bDATE\\b|\\bDATETIME\\b|\\bBOOLEAN\\b|\\bFLOAT\\b|\\bDOUBLE\\b|\\bDECIMAL\\b|\\bNUMERIC\\b|\\bBLOB\\b", "support.storage.type.builtin.sql", 75, true },
+			{ "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.sql", 68, false },
+			{ "<=|>=|<>|!=|\\+=|-=", "keyword.operator.sql", 55, false },
+			{ "[+\\-*/%=<>]", "keyword.operator.sql", 55, false },
+			{ "[;,()]", "punctuation.sql", 50, false },
+		};
+
+		rule_t const ini_rules[] =
+		{
+			{ ";[^\n]*", "comment.line.ini", 100, false },
+			{ "#[^\n]*", "comment.line.ini", 100, false },
+			{ "^\\s*\\[[^\\]]*\\]", "entity.name.section.ini", 90, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.ini", 85, false },
+			{ "'[^']*'", "string.quoted.single.ini", 85, false },
+			{ "^\\s*([A-Za-z0-9_.\\-]+)\\s*(?==)", "keyword.other.key.ini", 80, false },
+			{ "\\btrue\\b|\\bfalse\\b", "constant.language.boolean.ini", 75, false },
+			{ "\\b\\d+\\b", "constant.numeric.ini", 75, false },
+			{ "[=\\[\\]]", "punctuation.ini", 50, false },
+		};
+
+		rule_t const makefile_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.makefile", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.makefile", 95, false },
+			{ "\\$\\([A-Za-z0-9_]+\\)", "variable.other.makefile", 90, false },
+			{ "\\$\\{[A-Za-z0-9_]+\\}", "variable.other.makefile", 90, false },
+			{ "\\$[@^<*?+%]", "variable.other.automatic.makefile", 90, false },
+			{ "^\\s*ifeq\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*ifneq\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*ifdef\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*ifndef\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*else\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*endif\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*include\\b", "keyword.control.import.makefile", 80, false },
+			{ "^\\s*export\\b", "storage.modifier.export.makefile", 80, false },
+			{ "^\\s*unexport\\b", "storage.modifier.export.makefile", 80, false },
+			{ "^\\s*define\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*endef\\b", "keyword.control.directive.makefile", 80, false },
+			{ "^\\s*override\\b", "storage.modifier.makefile", 80, false },
+			{ "\\.PHONY\\b", "keyword.other.phony.makefile", 80, false },
+			{ "^([A-Za-z0-9_.\\-/%]+)\\s*(?=:)", "entity.name.function.target.makefile", 70, false },
+			{ "[:=]", "punctuation.makefile", 50, false },
+		};
+
+		rule_t const c_make_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.cmake", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.cmake", 95, false },
+			{ "\\$\\{[^}]*\\}", "variable.other.cmake", 90, false },
+			{ "\\$ENV\\{[^}]*\\}", "variable.other.env.cmake", 90, false },
+			{ "\\bif\\b", "keyword.conditional.cmake", 80, true },
+			{ "\\belseif\\b", "keyword.conditional.cmake", 80, true },
+			{ "\\belse\\b", "keyword.conditional.cmake", 80, true },
+			{ "\\bendif\\b", "keyword.conditional.cmake", 80, true },
+			{ "\\bforeach\\b", "keyword.control.loop.cmake", 80, true },
+			{ "\\bendforeach\\b", "keyword.control.loop.cmake", 80, true },
+			{ "\\bwhile\\b", "keyword.control.loop.cmake", 80, true },
+			{ "\\bendwhile\\b", "keyword.control.loop.cmake", 80, true },
+			{ "\\bfunction\\b", "storage.type.function.cmake", 80, true },
+			{ "\\bendfunction\\b", "storage.type.function.cmake", 80, true },
+			{ "\\bmacro\\b", "storage.type.macro.cmake", 80, true },
+			{ "\\bendmacro\\b", "storage.type.macro.cmake", 80, true },
+			{ "\\breturn\\b", "keyword.return.cmake", 80, true },
+			{ "\\bbreak\\b", "keyword.control.flow.cmake", 80, true },
+			{ "\\bcontinue\\b", "keyword.control.flow.cmake", 80, true },
+			{ "\\bON\\b|\\bOFF\\b|\\bTRUE\\b|\\bFALSE\\b", "constant.language.boolean.cmake", 75, false },
+			{ "\\b\\d+\\b", "constant.numeric.cmake", 75, false },
+			{ "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()", "support.function.cmake", 68, false },
+			{ "\\bAND\\b|\\bOR\\b|\\bNOT\\b|\\bMATCHES\\b|\\bSTREQUAL\\b", "keyword.operator.cmake", 55, true },
+			{ "[()]", "punctuation.cmake", 50, false },
+		};
+
+		rule_t const lua_rules[] =
+		{
+			{ "--\\[\\[.*?\\]\\]", "comment.block.lua", 100, false },
+			{ "--[^\n]*", "comment.line.lua", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.lua", 95, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.lua", 95, false },
+			{ "\\[\\[.*?\\]\\]", "string.quoted.long.lua", 95, false },
+			{ "\\bnil\\b", "constant.language.nil.lua", 85, false },
+			{ "\\btrue\\b", "constant.language.boolean.true.lua", 85, false },
+			{ "\\bfalse\\b", "constant.language.boolean.false.lua", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.lua", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.lua", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.lua", 85, false },
+			{ "\\breturn\\b", "keyword.return.lua", 80, false },
+			{ "\\bif\\b", "keyword.conditional.lua", 80, false },
+			{ "\\bthen\\b", "keyword.conditional.lua", 80, false },
+			{ "\\belseif\\b", "keyword.conditional.lua", 80, false },
+			{ "\\belse\\b", "keyword.conditional.lua", 80, false },
+			{ "\\bend\\b", "keyword.control.end.lua", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.lua", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.lua", 80, false },
+			{ "\\brepeat\\b", "keyword.control.loop.lua", 80, false },
+			{ "\\buntil\\b", "keyword.control.loop.lua", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.lua", 80, false },
+			{ "\\bbreak\\b", "keyword.control.flow.lua", 80, false },
+			{ "\\blocal\\b", "storage.modifier.local.lua", 80, false },
+			{ "\\band\\b", "keyword.operator.logical.lua", 80, false },
+			{ "\\bor\\b", "keyword.operator.logical.lua", 80, false },
+			{ "\\bnot\\b", "keyword.operator.logical.lua", 80, false },
+			{ "\\bin\\b", "keyword.operator.lua", 80, false },
+			{ "\\bfunction\\b", "storage.type.function.lua", 78, false },
+			{ "\\bself\\b", "variable.language.self.lua", 75, false },
+			{ "\\b([A-Z][A-Za-z0-9_]*)\\b", "entity.name.class.lua", 70, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.lua", 68, false },
+			{ "[.:]\\s*([a-zA-Z_][A-Za-z0-9_]*)\\b(?!\\s*\\()", "variable.other.member.lua", 65, false },
+			{ "\\.\\.|==|~=|<=|>=", "keyword.operator.lua", 55, false },
+			{ "[+\\-*/%=<>#^]", "keyword.operator.lua", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.lua", 50, false },
+		};
+
+		rule_t const perl_rules[] =
+		{
+			{ "#[^\n]*", "comment.line.perl", 100, false },
+			{ "\"(?:\\\\.|[^\\\\\"])*\"", "string.quoted.double.perl", 95, false },
+			{ "'(?:\\\\.|[^\\\\'])*'", "string.quoted.single.perl", 95, false },
+			{ "\\$[A-Za-z_][A-Za-z0-9_]*", "variable.other.scalar.perl", 90, false },
+			{ "@[A-Za-z_][A-Za-z0-9_]*", "variable.other.array.perl", 90, false },
+			{ "%[A-Za-z_][A-Za-z0-9_]*", "variable.other.hash.perl", 90, false },
+			{ "\\bundef\\b", "constant.language.undef.perl", 85, false },
+			{ "\\b0[xX][0-9A-Fa-f]+\\b", "constant.numeric.hex.perl", 85, false },
+			{ "\\b\\d+\\.\\d+\\b", "constant.numeric.float.perl", 85, false },
+			{ "\\b\\d+\\b", "constant.numeric.perl", 85, false },
+			{ "\\breturn\\b", "keyword.return.perl", 80, false },
+			{ "\\bif\\b", "keyword.conditional.perl", 80, false },
+			{ "\\belsif\\b", "keyword.conditional.perl", 80, false },
+			{ "\\belse\\b", "keyword.conditional.perl", 80, false },
+			{ "\\bunless\\b", "keyword.conditional.perl", 80, false },
+			{ "\\bwhile\\b", "keyword.control.loop.perl", 80, false },
+			{ "\\buntil\\b", "keyword.control.loop.perl", 80, false },
+			{ "\\bfor\\b", "keyword.control.loop.perl", 80, false },
+			{ "\\bforeach\\b", "keyword.control.loop.perl", 80, false },
+			{ "\\bdo\\b", "keyword.control.loop.perl", 80, false },
+			{ "\\blast\\b", "keyword.control.flow.perl", 80, false },
+			{ "\\bnext\\b", "keyword.control.flow.perl", 80, false },
+			{ "\\bredo\\b", "keyword.control.flow.perl", 80, false },
+			{ "\\buse\\b", "keyword.control.import.perl", 80, false },
+			{ "\\brequire\\b", "keyword.control.import.perl", 80, false },
+			{ "\\bpackage\\b", "keyword.control.package.perl", 80, false },
+			{ "\\bprint\\b", "support.function.print.perl", 80, false },
+			{ "\\bdefined\\b", "support.function.defined.perl", 80, false },
+			{ "\\bmy\\b", "storage.modifier.my.perl", 78, false },
+			{ "\\bour\\b", "storage.modifier.our.perl", 78, false },
+			{ "\\blocal\\b", "storage.modifier.local.perl", 78, false },
+			{ "\\bsub\\b", "storage.type.function.perl", 78, false },
+			{ "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()", "entity.name.function.perl", 68, false },
+			{ "=>|->|\\+\\+|--|<=>|==|!=|<=|>=|&&|\\|\\||\\.\\.|\\.=|\\+=|-=|\\*=|/=|%=", "keyword.operator.perl", 55, false },
+			{ "[+\\-*/%=<>!&|.^~?:]", "keyword.operator.perl", 55, false },
+			{ "[;,()\\[\\]{}]", "punctuation.perl", 50, false },
+		};
+
+		struct language_t
+		{
+			char const* scope_root;
+			rule_t const* rules;
+			size_t rule_count;
+		};
+
+		language_t const languages[] =
+		{
+			{ "source.c++", cpp_rules, sizeof(cpp_rules)/sizeof(cpp_rules[0]) },
+			{ "source.cpp", cpp_rules, sizeof(cpp_rules)/sizeof(cpp_rules[0]) },
+			{ "source.c", c_rules, sizeof(c_rules)/sizeof(c_rules[0]) },
+			{ "source.asl", acpi_rules, sizeof(acpi_rules)/sizeof(acpi_rules[0]) },
+			{ "source.dsl", acpi_rules, sizeof(acpi_rules)/sizeof(acpi_rules[0]) },
+			{ "source.python", python_rules, sizeof(python_rules)/sizeof(python_rules[0]) },
+			{ "source.js", java_script_rules, sizeof(java_script_rules)/sizeof(java_script_rules[0]) },
+			{ "source.ts", type_script_rules, sizeof(type_script_rules)/sizeof(type_script_rules[0]) },
+			{ "source.tsx", type_script_rules, sizeof(type_script_rules)/sizeof(type_script_rules[0]) },
+			{ "source.java", java_rules, sizeof(java_rules)/sizeof(java_rules[0]) },
+			{ "source.cs", c_sharp_rules, sizeof(c_sharp_rules)/sizeof(c_sharp_rules[0]) },
+			{ "source.objc", objective_c_rules, sizeof(objective_c_rules)/sizeof(objective_c_rules[0]) },
+			{ "source.objc++", objective_c_rules, sizeof(objective_c_rules)/sizeof(objective_c_rules[0]) },
+			{ "source.swift", swift_rules, sizeof(swift_rules)/sizeof(swift_rules[0]) },
+			{ "source.rust", rust_rules, sizeof(rust_rules)/sizeof(rust_rules[0]) },
+			{ "source.go", go_rules, sizeof(go_rules)/sizeof(go_rules[0]) },
+			{ "source.php", php_rules, sizeof(php_rules)/sizeof(php_rules[0]) },
+			{ "source.ruby", ruby_rules, sizeof(ruby_rules)/sizeof(ruby_rules[0]) },
+			{ "source.shell", shell_rules, sizeof(shell_rules)/sizeof(shell_rules[0]) },
+			{ "source.json", json_rules, sizeof(json_rules)/sizeof(json_rules[0]) },
+			{ "text.xml", xml_rules, sizeof(xml_rules)/sizeof(xml_rules[0]) },
+			{ "source.yaml", yaml_rules, sizeof(yaml_rules)/sizeof(yaml_rules[0]) },
+			{ "text.html.markdown", markdown_rules, sizeof(markdown_rules)/sizeof(markdown_rules[0]) },
+			{ "source.sql", sql_rules, sizeof(sql_rules)/sizeof(sql_rules[0]) },
+			{ "source.ini", ini_rules, sizeof(ini_rules)/sizeof(ini_rules[0]) },
+			{ "source.makefile", makefile_rules, sizeof(makefile_rules)/sizeof(makefile_rules[0]) },
+			{ "source.cmake", c_make_rules, sizeof(c_make_rules)/sizeof(c_make_rules[0]) },
+			{ "source.lua", lua_rules, sizeof(lua_rules)/sizeof(lua_rules[0]) },
+			{ "source.perl", perl_rules, sizeof(perl_rules)/sizeof(perl_rules[0]) },
+		};
+
+		struct compiled_rule_t
+		{
+			std::regex re;
+			std::string token_type;
+			int priority;
+		};
+
+		std::regex_constants::syntax_option_type const kFlags =
+		    std::regex_constants::ECMAScript | std::regex_constants::optimize;
+
+		// Lazily compiled per language, then cached for the life of the process --
+		// std::regex construction is the expensive part, not matching, and a
+		// buffer re-parses constantly, so compiling 1000+ regexes per call would
+		// be a real cost. Rules are sorted by descending priority once, up front,
+		// matching the std::stable_sort done in SSHighlighter::highlightBlock().
+		std::vector<compiled_rule_t> const& compiled_rules_for (language_t const& lang)
+		{
+			static std::map<std::string, std::vector<compiled_rule_t>> cache;
+			auto it = cache.find(lang.scope_root);
+			if(it != cache.end())
+				return it->second;
+
+			std::vector<compiled_rule_t> compiled;
+			compiled.reserve(lang.rule_count);
+			for(size_t i = 0; i < lang.rule_count; ++i)
+			{
+				rule_t const& r = lang.rules[i];
+				try
+				{
+					auto flags = kFlags;
+					if(r.case_insensitive)
+						flags |= std::regex_constants::icase;
+					compiled.push_back(compiled_rule_t{ std::regex(r.pattern, flags), r.token_type, r.priority });
+				}
+				catch(std::regex_error const&)
+				{
+					// A pattern that was valid under Qt's PCRE-flavored QRegularExpression
+					// but isn't valid ECMAScript syntax under std::regex. Skip it rather
+					// than crash the parser -- every pattern ported so far compiles clean,
+					// so this is a safety net for any future rule added to the Qt side.
+					continue;
+				}
+			}
+			std::stable_sort(compiled.begin(), compiled.end(),
+			    [](compiled_rule_t const& a, compiled_rule_t const& b) { return a.priority > b.priority; });
+
+			return cache.emplace(lang.scope_root, std::move(compiled)).first->second;
+		}
+
+		language_t const* language_for_scope (scope::scope_t const& scope)
+		{
+			for(auto const& lang : languages)
+			{
+				if(scope.has_prefix(scope::scope_t(lang.scope_root)))
+					return &lang;
+			}
+			return nullptr;
+		}
+	} /* anonymous */
+
 	std::map<size_t, scope::scope_t> refine (std::string const& lineText,
 	    std::map<size_t, scope::scope_t> const& grammarScopes)
 	{
-		// Passthrough for now — grammar scopes flow through unmodified until
-		// the core is wired in above.
-		return grammarScopes;
-	}
+		if(grammarScopes.empty() || lineText.empty())
+			return grammarScopes;
 
+		// Language is read off whatever scope the grammar assigned at the start
+		// of the line -- same idea as SSHighlighter::currentLanguage, just
+		// derived from the grammar instead of tracked separately.
+		language_t const* lang = language_for_scope(grammarScopes.begin()->second);
+		if(!lang)
+			return grammarScopes; // no ported ruleset for this language yet -- passthrough
+
+		std::vector<compiled_rule_t> const& rules = compiled_rules_for(*lang);
+
+		// Mirrors SSHighlighter::highlightBlock(): priority-sorted rules, each
+		// match applied only where no higher-priority rule has already claimed
+		// that character range.
+		std::vector<bool> claimed(lineText.size(), false);
+		struct semantic_match_t { size_t start; size_t length; std::string atom; };
+		std::vector<semantic_match_t> semanticAtoms;
+
+		for(auto const& rule : rules)
+		{
+			auto begin = std::sregex_iterator(lineText.begin(), lineText.end(), rule.re);
+			auto end   = std::sregex_iterator();
+			for(auto it = begin; it != end; ++it)
+			{
+				std::smatch const& m = *it;
+				size_t start  = m.position(0);
+				size_t length = m.length(0);
+				if(length == 0)
+					continue;
+
+				bool alreadyClaimed = false;
+				for(size_t i = start; i < start + length && i < claimed.size(); ++i)
+				{
+					if(claimed[i])
+					{
+						alreadyClaimed = true;
+						break;
+					}
+				}
+				if(alreadyClaimed)
+					continue;
+
+				for(size_t i = start; i < start + length && i < claimed.size(); ++i)
+					claimed[i] = true;
+				semanticAtoms.push_back(semantic_match_t{ start, length, "meta.semantic." + rule.token_type });
+			}
+		}
+
+		if(semanticAtoms.empty())
+			return grammarScopes;
+
+		// semanticAtoms holds only each match's START offset so far --
+		// pair it back up with its length (claimed[] already proved these
+		// ranges don't overlap) so each pushed atom can be reverted at the
+		// match's end, instead of leaking onto every offset after it.
+		std::sort(semanticAtoms.begin(), semanticAtoms.end(),
+		    [](semantic_match_t const& a, semantic_match_t const& b) { return a.start < b.start; });
+
+		// Active grammar scope at `offset`, from the ORIGINAL grammar map only --
+		// never from `result`, so one semantic match reverting never inherits
+		// an atom pushed by an earlier, unrelated match.
+		auto grammarScopeAt = [&] (size_t offset) -> scope::scope_t
+		{
+			auto it = grammarScopes.upper_bound(offset);
+			return (it == grammarScopes.begin()) ? scope::scope_t() : std::prev(it)->second;
+		};
+
+		std::map<size_t, scope::scope_t> result = grammarScopes;
+		for(auto const& m : semanticAtoms)
+		{
+			scope::scope_t pushed = grammarScopeAt(m.start);
+			pushed.push_scope(m.atom);
+			result[m.start] = pushed;
+
+			// Revert at the match's end. If a later match starts at the exact
+			// same offset (back-to-back tokens), its own start-insert below
+			// overwrites this when the loop reaches it, since matches are
+			// processed in ascending start order -- so this is always safe to
+			// write unconditionally.
+			size_t end = m.start + m.length;
+			if(end < lineText.size())
+				result[end] = grammarScopeAt(end);
+		}
+		return result;
+	}
 } /* sshighlighter */
